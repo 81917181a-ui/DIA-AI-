@@ -31,6 +31,8 @@ from oud2_export import (
     build_sample_oud2,
     build_all_lines_zip,
     build_oud2_from_custom_dia,
+    densify_small_dia,
+    summarize_required_formations,
     build_dense_oud2,
     resolve_line_def,
 )
@@ -144,6 +146,10 @@ SYSTEM_PROMPT_TEMPLATE = """あなたは「鉄道ダイヤ作成専門AI」で�
     （会話の中で密度や間隔の指定がなければ、各停は2〜5分程度、優等種別は
     10〜20分程度など、常識的な値を自分で判断して補ってよい）。
   - stopsや個々の列車の時刻は書かないこと（プログラム側で自動計算されるため）。
+  - 「◯◯線のダイヤを作って」のように本数や時間帯の指定がない依頼は、数本の例を並べず、必ずこの書き方2で
+    終日（start_hour=5, end_hour=24）の条件を指定すること。書き方1を使ってよいのは、ユーザーが
+    「3本だけ」「この2本の時刻を教えて」のように少数の列車を明示したときだけである。
+    どの路線でも同じ（八原電鉄・金田線・BRTなど全路線）。
 
   ## 書き方3: 編成（運転士）の数を指定されたとき（"formations"を使う）
   「運転士10人」「10編成」「運用は10本」のように編成・運転士・運用の数が指定されたら、
@@ -1371,9 +1377,40 @@ def main():
                 else:
                     reply, new_custom_dia = extract_dia_json(raw_reply)
                     if new_custom_dia:
+                        # 列車が数本しかなく本数の指定もないときは、終日の条件ダイヤに広げる
+                        new_custom_dia = densify_small_dia(new_custom_dia, user_input)
                         # 隠しJSONブロックを取り除いた本文で表示し直す
                         placeholder.empty()
                         st.markdown(reply)
+                        # 終日ダイヤなど本数が多いとき、必要な電車（編成）の数を知らせる
+                        _gen = new_custom_dia.get("generate") or {}
+                        if _gen and not _gen.get("formations"):
+                            _need = summarize_required_formations(new_custom_dia)
+                            if _need:
+                                def _hm(sec):
+                                    sec = int(sec)
+                                    return f"{sec // 3600}:{sec % 3600 // 60:02d}"
+                                _msg = (
+                                    f"🚃 このダイヤの運転には、電車が**{_need['formations']}編成**（運用）必要です。"
+                                    f"全{_need['trains']}本（下り{_need['kudari']}本・上り{_need['nobori']}本）を、"
+                                    f"折り返しでつなげて数えました。1編成あたり平均{_need['avg_trips']:.0f}本"
+                                    f"（最大{_need['max_trips']}本）、"
+                                    + (f"{_hm(_need['first'])}ごろの出区から{_hm(_need['last'])}ごろの入区まで。"
+                                       if _need["first"] is not None and _need["last"] is not None else "")
+                                    + "編成数は、折り返し時間を3分以上とって数えています。"
+                                )
+                                reply = reply + "\n\n" + _msg
+                                st.info(_msg)
+                        if new_custom_dia.get("auto_expanded"):
+                            _g = new_custom_dia["generate"]
+                            _note = (
+                                f"上の表は例として{new_custom_dia['auto_expanded']}本だけでしたが、"
+                                f"{_g['start_hour']}:00〜{_g['end_hour']}:00の全列車（往復）に広げました。"
+                                ".oud2・運転表・ダイヤグラムはこの全列車で作ります。"
+                                "間隔や時間帯を変えたいときは「7時から10時、各停5分間隔」のように話しかけてください。"
+                            )
+                            reply = reply + "\n\n" + _note
+                            st.info(_note)
 
                     # oud2も頼まれていた場合、会話の内容を踏まえて今作られたダイヤを
                     # そのままoud2ファイルにする（機械生成の終日ダイヤにはフォールバックしない）
