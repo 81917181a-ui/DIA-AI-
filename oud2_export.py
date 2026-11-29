@@ -1809,6 +1809,36 @@ def _attach_tracks(line_def: dict, kudari_trains: list, nobori_trains: list) -> 
         print(f"[tracks] oud2の番線の割り当てをスキップしました: {type(e).__name__}: {e}", flush=True)
 
 
+def summarize_required_formations(custom_dia: dict):
+    """
+    終日ダイヤなど、本数の多いダイヤに必要な電車（編成）の数を数える。
+    折り返しでつながる列車を1編成（運用）にまとめ、その数を返す。
+    戻り値: {"formations": 編成数, "trains": 全列車数, "kudari": 下り本数, "nobori": 上り本数,
+            "max_trips": 1編成が走る最大の列車数, "avg_trips": 平均, "first": 最初の出区秒, "last": 最後の入区秒}
+    数えられなければ None。
+    """
+    try:
+        from diagram_export import _infos_from_internal_trains, assign_formations
+        line_def, kudari, nobori = expand_custom_dia(custom_dia)
+        infos = _infos_from_internal_trains(line_def, kudari, nobori)
+        if not infos:
+            return None
+        formations = assign_formations(infos)
+        trips = [len(f) for f in formations]
+        starts = [i["origin_time"] for i in infos if i.get("origin_time") is not None]
+        ends = [i["terminus_time"] for i in infos if i.get("terminus_time") is not None]
+        return {
+            "formations": len(formations), "trains": len(infos),
+            "kudari": len(kudari), "nobori": len(nobori),
+            "max_trips": max(trips), "avg_trips": sum(trips) / len(trips),
+            "first": min(starts) if starts else None, "last": max(ends) if ends else None,
+            "line_name": line_def["line_name"],
+        }
+    except Exception as e:  # noqa: BLE001
+        print(f"[formations] 必要編成数を数えられませんでした: {type(e).__name__}: {e}", flush=True)
+        return None
+
+
 def build_oud2_from_custom_dia(custom_dia: dict) -> bytes:
     """
     チャットでユーザーが実際に依頼して作られたダイヤ（Geminiが出力したDIA_JSON）から
