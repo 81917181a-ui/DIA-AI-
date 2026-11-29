@@ -73,10 +73,17 @@ def _candidates(tracks, kind, heading, in_line, out_line):
         return refuges + mains
     if kind in ("turn", "origin"):
         # 折り返し・始発は、折り返し専用線があればそれを優先
-        return turnbacks + mains + refuges
-    if kind == "term":
-        return mains + turnbacks + refuges
-    return mains + refuges  # stop
+        order = turnbacks + mains + refuges
+    elif kind == "term":
+        order = mains + turnbacks + refuges
+    else:
+        order = mains + refuges  # stop
+    if kind == "stop":
+        return order
+    # 始発・折り返し・終着は、向きに合う番線がすべて使用中のとき他の番線も使う
+    # （停車中の列車どうしが同じ番線に重ならないように）
+    spare = [t for t in pool if t["role"] in ("main", "refuge") and t not in order]
+    return order + spare
 
 
 def annotate_tracks(line_def: dict, formations: list) -> None:
