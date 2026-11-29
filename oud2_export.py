@@ -267,7 +267,7 @@ def _ekijikoku_field(stations: list, direction: str, stops: dict, service: str, 
 
 def _append_ressya(
     lines: list, stations: list, direction: str, service_index: int,
-    service_name: str, train_number: str, stops: dict, tracks: dict = None,
+    service_name: str, train_number: str, stops: dict, tracks: dict = None, ops: list = None,
 ):
     lines.append("Ressya.")
     lines.append(f"Houkou={direction}")
@@ -275,6 +275,8 @@ def _append_ressya(
     if train_number:
         lines.append(f"Ressyabangou={train_number}")
     lines.append(f"EkiJikoku={_ekijikoku_field(stations, direction, stops, service_name, tracks)}")
+    for side, pos, value in (ops or []):  # 出区（B・運用番号つき）／入区（A）
+        lines.append(f"Operation{pos}{side}={value}")
     lines.append(".")
 
 
@@ -288,14 +290,14 @@ def _append_dia_block(
     for t in kudari_trains:
         _append_ressya(
             lines, stations, "Kudari", t["service_index"], service_types[t["service_index"]],
-            t.get("train_number", ""), t["stops"], t.get("tracks"),
+            t.get("train_number", ""), t["stops"], t.get("tracks"), t.get("ops"),
         )
     lines.append(".")
     lines.append("Nobori.")
     for t in nobori_trains:
         _append_ressya(
             lines, stations, "Nobori", t["service_index"], service_types[t["service_index"]],
-            t.get("train_number", ""), t["stops"], t.get("tracks"),
+            t.get("train_number", ""), t["stops"], t.get("tracks"), t.get("ops"),
         )
     lines.append(".")
     lines.append(".")
