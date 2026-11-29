@@ -462,6 +462,139 @@ KONISHITANI_LINE_NOTES = (
 )
 
 # ---------------------------------------------------------------------------
+# 番線情報（運転表の「番線」欄に使う）。ここに無い駅は番線欄を空欄にする。
+#   no         : 番線の表示名（"1" など）
+#   role       : main=通常の発着線 / refuge=待避線 / pass=通過線 / turnback=折り返し専用 / other=他線方面（自動では使わない）
+#   heads      : この番線から（へ）出ていく向き。(路線キー, "Kudari"|"Nobori") の一覧。None なら向きを問わない。
+#                Kudari/Nobori はその路線の駅一覧の並び順（本線なら尾羽原→千鳥が Kudari＝千鳥方面）。
+#   also_main  : refuge の番線だが、この向きの列車には通常の発着線としても使う向き。
+#   in_lines   : turnback の番線で、この路線から来た列車だけが使える、という指定。
+# ---------------------------------------------------------------------------
+_M, _I, _B, _R, _C = "obakyu_main", "itoi_line", "chidori_branch", "rapid_line", "kanada_line"
+_K, _N = "Kudari", "Nobori"
+
+
+def _t(no, role="main", heads=None, also_main=None, in_lines=None, note=""):
+    return {
+        "no": str(no), "role": role, "heads": heads, "also_main": also_main or [],
+        "in_lines": in_lines, "note": note,
+    }
+
+
+TRACK_INFO = {
+    "尾羽原": [_t(n) for n in range(1, 6)],
+    "井口": [
+        _t(1, "refuge", [(_M, _K), (_I, _K)], also_main=[(_I, _K)], note="千鳥方面待避線・飛岡線方面"),
+        _t(2, "main", [(_M, _K)], note="千鳥方面"),
+        _t(3, "main", [(_M, _N)], note="尾羽原方面"),
+        _t(4, "refuge", [(_M, _N)], note="尾羽原方面待避線"),
+    ],
+    "梅郷": [
+        _t(0, "other", [], note="飛岡方面"),
+        _t(1, "main", [(_M, _K)], note="千鳥方面"),
+        _t(2, "main", [(_M, _N)], note="尾羽原方面"),
+    ],
+    "安越": [
+        _t(1, "refuge", [(_M, _K)], note="千鳥方面待避線"),
+        _t(2, "main", [(_M, _K)], note="千鳥方面"),
+        _t(3, "main", [(_M, _N)], note="尾羽原方面"),
+        _t(4, "refuge", [(_M, _N)], note="尾羽原方面待避線"),
+    ],
+    "千峰": [
+        _t(1, "main", [(_M, _K)], note="千鳥方面"),
+        _t(2, "main", [(_M, _N)], note="尾羽原方面"),
+        _t(3, "refuge", [(_M, _N)], note="尾羽原方面待避線"),
+    ],
+    "南雲谷": [
+        _t(1, "main", [(_M, _K)], note="千鳥方面（両側に通過線あり）"),
+        _t(2, "main", [(_M, _N)], note="尾羽原方面（両側に通過線あり）"),
+        _t("通過線", "pass", [(_M, _K)], note="千鳥方面の通過線"),
+        _t("通過線", "pass", [(_M, _N)], note="尾羽原方面の通過線"),
+    ],
+    "雲谷": [
+        _t(1, "main", [(_M, _K)], note="千鳥方面"),
+        _t(2, "main", [(_M, _N)], note="尾羽原方面"),
+        _t(3, "refuge", [(_M, _N)], note="尾羽原方面待避線"),
+    ],
+    "高徳": [
+        _t(1, "refuge", [(_M, _N)], note="尾羽原方面待避線"),
+        _t(2, "main", [(_M, _N)], note="尾羽原方面"),
+        _t(3, "main", [(_M, _K)], note="千鳥方面"),
+        _t(4, "refuge", [(_M, _K)], note="千鳥方面待避線"),
+    ],
+    "紀田": [_t(n, "main", [(_M, _K)], note="千鳥方面") for n in (1, 2, 3)]
+    + [_t(n, "main", [(_M, _N)], note="尾羽原方面") for n in (4, 5, 6)],
+    "千鳥": [
+        _t(0, "turnback", None, in_lines=[_I, _B], note="千鳥支線・問屋町から来た電車専用の折り返し線"),
+        _t(1, "main", [(_M, _N)], note="尾羽原方面"),
+        _t(2, "main", [(_R, _K)], note="高速線など方面"),
+        _t(3, "refuge", [(_R, _K)], note="高速線など方面の待避線"),
+    ],
+    "金田": [  # 地上駅（尾羽急高速線側）
+        _t(1, "refuge", [(_R, _N)], note="千鳥方面（高速線）待避線"),
+        _t(2, "main", [(_R, _N)], note="高速線方面"),
+        _t(3, "main", [(_C, _K)], note="金田線方面"),
+        _t(4, "refuge", [(_C, _K)], note="金田線方面の待避線"),
+    ],
+    "本郷": [
+        _t(1, "main", [(_I, _K), (_B, _K)], note="千鳥方面（千鳥支線・井問線方面）"),
+        _t(2, "main", [(_I, _K)], note="千鳥方面"),
+        _t(3, "main", [(_I, _N)], note="井口方面"),
+        _t(4, "refuge", [(_I, _N), (_B, _N)], also_main=[(_B, _N)], note="千鳥支線からの電車と待避線"),
+    ],
+    "鵲橋": [
+        _t(1, "main", [(_C, _N)], note="金田方面"),
+        _t(2, "main", [(_C, _K)], note="金田市方面"),
+        _t(3, "refuge", [(_C, _K)], note="金田市方面の待避線"),
+    ],
+    "金田新都心": [
+        _t(1, "turnback", None, note="折り返し専用"),
+        _t(2, "main", None, note="飛岡線方面と折り返し"),
+        _t(3, "main", None, note="飛岡線方面と折り返し"),
+    ],
+    # この駅は現在の路線データにはない（参考情報として保存）
+    "百鳥": [
+        _t(1, "other", [], note="北尾羽方面"),
+        _t(2, "other", [], note="金田方面"),
+        _t(3, "other", [], note="金田方面"),
+    ],
+    "南箱倉": [
+        _t(1, "turnback", None, note="折り返し線"),
+        _t(2, "other", [], note="百鳥方面"),
+        _t(3, "other", [], note="百鳥方面と逆方向"),
+    ],
+    "高徳空港": [
+        _t("地下1", "other", [], note="地下"), _t("地下2", "other", [], note="地下"),
+        _t("地上1", "other", [], note="地上"), _t("地上2", "other", [], note="地上"),
+        _t("地上3", "other", [], note="地上"),
+    ],
+}
+
+# 同じ駅名でも路線によって番線が違う駅（金田線の金田は地下駅）。(駅名, その駅が属する路線キー)
+TRACK_INFO_BY_LINE = {
+    ("金田", _C): [
+        _t(11, "main", [(_C, _N), (_R, _N)], note="高速線方面"),
+        _t(12, "main", [(_C, _K)], note="新都心方面"),
+    ],
+}
+
+
+def _track_label(t: dict) -> str:
+    name = f"{t['no']}番線" if str(t["no"]).isdigit() else str(t["no"])
+    return f"{name}={t['note']}" if t["note"] else name
+
+
+def build_track_context_text() -> str:
+    """AIに渡す、駅ごとの番線情報の説明文。"""
+    out = ["", "# 番線情報（運転表の番線欄に自動で使われる。ここに無い駅は空欄）"]
+    for name, tracks in TRACK_INFO.items():
+        out.append(f"- {name}: " + " / ".join(_track_label(t) for t in tracks))
+    for (name, line), tracks in TRACK_INFO_BY_LINE.items():
+        out.append(f"- {name}（{line}側）: " + " / ".join(_track_label(t) for t in tracks))
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
 # 餅壁BRT（BRT1〜BRT3、いずれも全停留所停車・双方向運行）
 # ---------------------------------------------------------------------------
 BRT_SERVICE_TYPES = ["BRT"]
@@ -873,4 +1006,5 @@ def build_line_context_text() -> str:
         "尾羽原は列車の始発駅としてだけ使い、井問線から来た列車は井口で終着して井口始発になる。"
     )
 
+    lines.append(build_track_context_text())
     return "\n".join(lines)
