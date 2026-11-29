@@ -492,7 +492,8 @@ def _assign_formations(infos: list, min_turnback_sec: int = 180):
                 if st_idx != info["origin_idx"] or avail_time is None:
                     continue
                 if avail_time + min_turnback_sec <= info["origin_time"]:
-                    if best_avail is None or avail_time > best_avail:
+                    # 先に着いた編成から順に使う（OuDia／ExDiaが運用をつなぐ順序と同じ）
+                    if best_avail is None or avail_time < best_avail:
                         best_avail, best_i = avail_time, i
 
         if best_i is not None:
@@ -566,6 +567,81 @@ def build_untenhyou_html(custom_dia: dict, time_unit: str = "sec", min_turnback_
     return _render_untenhyou_html(formations, time_unit), len(formations), len(infos)
 
 
+def _annotate_operations(line_def: dict, formations: list) -> None:
+    """
+    各編成（運用）の最初の列車に「出区（運用番号つき）」、最後の列車に「入区」を付ける。
+    OuDiaSecondの駅作業（Operation{駅順}B / A）として書き出され、OuDia・ExDiaで
+    全列車が運用番号つきの編成として、始発から終電までつながって表示される。
+    """
+    from oud2_export import DUTY_LETTERS, format_oud2_time
+
+    n = len(line_def["stations"])
+    letters = DUTY_LETTERS
+    used = {i.get("duty") for tr in formations for i in tr if i.get("duty")}
+    auto_no = 0
+    for trains in formations:
+        if not trains:
+            continue
+        duty = next((i.get("duty") for i in trains if i.get("duty")), "")
+        if not duty:
+            while True:
+                auto_no += 1
+                duty = f"{auto_no:02d}{letters[(auto_no - 1) % len(letters)]}"
+                if duty not in used:
+                    used.add(duty)
+                    break
+        for info in trains:
+            t = info.get("internal")
+            if t is None:
+                continue
+            t["duty"] = duty
+            t["ops"] = []
+
+        def _pos(info, idx):  # その列車の進行方向での駅順（OuDiaのOperation番号）
+            return idx if info["direction"] == "Kudari" else n - 1 - idx
+
+        first, last = trains[0], trains[-1]
+        if first.get("internal") is not None and first.get("row_idx"):
+            dep = first["rows"][0][2] if first["rows"][0][2] is not None else first["rows"][0][1]
+            if isinstance(dep, (int, float)):
+                first["internal"]["ops"].append(
+                    ("B", _pos(first, first["row_idx"][0]), f"3/{format_oud2_time(max(0, dep - 300))}${duty}")
+                )
+        if last.get("internal") is not None and last.get("row_idx"):
+            arr = last["rows"][-1][1] if last["rows"][-1][1] is not None else last["rows"][-1][2]
+            if isinstance(arr, (int, float)):
+                last["internal"]["ops"].append(
+                    ("A", _pos(last, last["row_idx"][-1]), f"3/{format_oud2_time(arr + 300)}")
+                )
+
+
+def _generic_refuge_tracks(line_def: dict, formations: list) -> None:
+    """
+    番線情報のない駅でも、待避で止まる列車は待避線（3番線以降）に入れる
+    （通過する列車と同じ番線に止まって、OuDia・ExDiaで番線が重なるのを防ぐため）。.oud2専用。
+    """
+    from oud2_export import _station_track_labels
+    from track_assign import _tracks_for
+
+    for trains in formations:
+        for info in trains:
+            t, idxs = info.get("internal"), info.get("row_idx")
+            if t is None or not idxs:
+                continue
+            for p, idx in enumerate(idxs):
+                note = str(info["rows"][p][3])
+                if "待ち" not in note or "通過（" in note:
+                    continue
+                st = line_def["stations"][idx]
+                if _tracks_for(st["name"], st.get("seg_line", line_def["key"])):
+                    continue
+                labels = _station_track_labels(st)
+                if len(labels) < 3:
+                    continue
+                k = 2 if (info["direction"] == "Kudari" or len(labels) < 4) else 3
+                t.setdefault("tracks", {})[idx] = labels[k]
+
+
 def _annotate_tracks_safe(line_def: dict, formations: list) -> None:
     """運転表の番線欄を埋める。番線の割り当てに失敗しても、運転表そのものは出す。"""
     try:
@@ -577,6 +653,8 @@ def _annotate_tracks_safe(line_def: dict, formations: list) -> None:
                 t = info.get("internal")
                 if t is not None and info.get("tracks") and info.get("row_idx"):
                     t["tracks"] = {i: lab for i, lab in zip(info["row_idx"], info["tracks"]) if lab}
+        _generic_refuge_tracks(line_def, formations)
+        _annotate_operations(line_def, formations)
     except Exception as e:  # noqa: BLE001
         print(f"[tracks] 番線の割り当てに失敗しました: {type(e).__name__}: {e}", flush=True)
 
