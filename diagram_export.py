@@ -380,6 +380,7 @@ def _infos_from_internal_trains(line_def: dict, kudari_trains: list, nobori_trai
                     "service": line_def["service_types"][train["service_index"]],
                     "destination": terminus_name,
                     "rows": rows,
+                    "row_idx": [idx for idx in order if idx in train["stops"]],
                     "origin_idx": stop_indices[0],
                     "origin_time": origin_dep if origin_dep is not None else origin_arr,
                     "terminus_idx": stop_indices[-1],
@@ -511,7 +512,7 @@ def build_untenhyou_html(custom_dia: dict, time_unit: str = "sec", min_turnback_
     チャットで実際に作られたダイヤ（DIA_JSON）から、編成（運用）単位でつなげた
     運転表（スタフ）のHTMLを1ファイルで生成する。画面には「列車番号・種別・行き先」の
     ヘッダーと、「駅名・着時刻・発時刻・通過待ち等」の表を列車ごとに並べ、印刷時に
-    1列車＝1ページで改ページされるようにしている（番線の列は含めない）。
+    1列車＝1ページで改ページされるようにしている。番線は駅ごとの番線情報（stations_data.TRACK_INFO）があるときだけ表示し、ない駅は空欄。
 
     戻り値: (HTML文字列をUTF-8エンコードしたbytes, 編成数, 列車数)
     """
@@ -526,6 +527,7 @@ def build_untenhyou_html(custom_dia: dict, time_unit: str = "sec", min_turnback_
         except Exception:
             pass  # 備考の追加に失敗しても、運転表そのものは出す
         formations = assign_formations(infos, min_turnback_sec=min_turnback_sec)
+        _annotate_tracks_safe(line_def, formations)
         return _render_untenhyou_html(formations, time_unit), len(formations), len(infos)
 
     infos = []
@@ -549,6 +551,8 @@ def build_untenhyou_html(custom_dia: dict, time_unit: str = "sec", min_turnback_
                 "service": train.get("service", ""),
                 "destination": rows[-1][0],
                 "rows": rows,
+                "row_idx": (list(range(min(indices), max(indices) + 1)) if direction == "Kudari"
+                            else list(range(max(indices), min(indices) - 1, -1))),
                 "origin_idx": indices[0],
                 "origin_time": origin_time,
                 "terminus_idx": indices[-1],
@@ -558,7 +562,23 @@ def build_untenhyou_html(custom_dia: dict, time_unit: str = "sec", min_turnback_
         )
 
     formations = assign_formations(infos, min_turnback_sec=min_turnback_sec)
+    _annotate_tracks_safe(line_def, formations)
     return _render_untenhyou_html(formations, time_unit), len(formations), len(infos)
+
+
+def _annotate_tracks_safe(line_def: dict, formations: list) -> None:
+    """運転表の番線欄を埋める。番線の割り当てに失敗しても、運転表そのものは出す。"""
+    try:
+        from track_assign import annotate_tracks
+        annotate_tracks(line_def, formations)
+        # oud2に書き出すときのため、元の列車データにも番線（{駅index: 番線名}）を持たせる
+        for trains in formations:
+            for info in trains:
+                t = info.get("internal")
+                if t is not None and info.get("tracks") and info.get("row_idx"):
+                    t["tracks"] = {i: lab for i, lab in zip(info["row_idx"], info["tracks"]) if lab}
+    except Exception as e:  # noqa: BLE001
+        print(f"[tracks] 番線の割り当てに失敗しました: {type(e).__name__}: {e}", flush=True)
 
 
 def build_formation_oud2_zip(custom_dia: dict, min_turnback_sec: int = 180):
@@ -579,6 +599,11 @@ def build_formation_oud2_zip(custom_dia: dict, min_turnback_sec: int = 180):
     if not infos:
         raise ValueError("列車が1本もないため、.oud2に分けられません。")
     formations = assign_formations(infos, min_turnback_sec=min_turnback_sec)
+    try:
+        _annotate_refuge_notes(line_def, infos)
+    except Exception:
+        pass
+    _annotate_tracks_safe(line_def, formations)
 
     buf = io.BytesIO()
     names = []
@@ -606,12 +631,14 @@ def _render_untenhyou_html(formations: list, time_unit: str = "sec") -> bytes:
     sheets = []
     for f_idx, trains_in_formation in enumerate(formations, start=1):
         for duty_idx, info in enumerate(trains_in_formation, start=1):
+            tracks = info.get("tracks") or [""] * len(info["rows"])
             rows_html = "\n".join(
                 f'<tr><td class="station">{name}</td>'
+                f'<td class="track">{trk}</td>'
                 f'<td class="time">{_format_untenhyou_time(arr, time_unit)}</td>'
                 f'<td class="time">{_format_untenhyou_time(dep, time_unit)}</td>'
                 f'<td class="note">{note}</td></tr>'
-                for name, arr, dep, note in info["rows"]
+                for (name, arr, dep, note), trk in zip(info["rows"], tracks)
             )
             sheets.append(f"""<section class="sheet">
   <div class="formation-label">編成{f_idx} - 第{duty_idx}運用</div>
@@ -620,7 +647,7 @@ def _render_untenhyou_html(formations: list, time_unit: str = "sec") -> bytes:
     <tr><td class="big">{info['train_number']}</td><td class="big" style="color:{service_color(info['service'])}">{info['service']}</td><td class="big">{info['destination']}</td></tr>
   </table>
   <table class="maintable">
-    <tr><th>駅名</th><th>着時刻</th><th>発時刻</th><th>通過待ち等</th></tr>
+    <tr><th>駅名</th><th>番線</th><th>着時刻</th><th>発時刻</th><th>通過待ち等</th></tr>
     {rows_html}
   </table>
 </section>""")
@@ -644,6 +671,7 @@ def _render_untenhyou_html(formations: list, time_unit: str = "sec") -> bytes:
   .headertable .big {{ font-size: 22px; font-weight: bold; padding: 10px; }}
   .maintable td.station {{ text-align: left; font-weight: bold; white-space: nowrap; }}
   .maintable td.time {{ font-variant-numeric: tabular-nums; }}
+  .maintable td.track {{ font-weight: bold; white-space: nowrap; }}
   @media print {{
     .sheet {{ padding: 12mm; }}
   }}
