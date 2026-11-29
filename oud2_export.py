@@ -144,9 +144,33 @@ def format_oud2_time(total_seconds) -> str:
     return f"{h}{m:02d}{s:02d}"
 
 
+def _station_track_labels(station: dict) -> list:
+    """
+    その駅のOuDiaの番線名リスト（番線の並び）。番線情報（TRACK_INFO）がある駅はそれに従い、
+    ない駅は設備の線数から「1番線…N番線」にする。戻り値は表示名のリスト（例: ["1","2","通過線"]）。
+    """
+    try:
+        from track_assign import _tracks_for
+        data = _tracks_for(station["name"], station.get("seg_line"))
+    except Exception:
+        data = None
+    if data:
+        labels = []
+        for t in data:
+            if t["role"] != "other" and t["no"] not in labels:
+                labels.append(t["no"])
+        if labels:
+            return labels
+    return [str(i) for i in range(1, _parse_track_count(station.get("facilities", "")) + 1)]
+
+
+def _track_display_name(label: str) -> str:
+    return f"{label}番線" if str(label).isdigit() else str(label)
+
+
 def _append_eki_blocks(lines: list, stations: list):
     for station in stations:
-        track_count = _parse_track_count(station.get("facilities", ""))
+        labels = _station_track_labels(station)
         lines.append("Eki.")
         lines.append(f"Ekimei={station['name']}")
         lines.append("Ekijikokukeisiki=Jikokukeisiki_Hatsuchaku")
@@ -154,10 +178,10 @@ def _append_eki_blocks(lines: list, stations: list):
         lines.append("DownMain=1")
         lines.append("UpMain=2")
         lines.append("EkiTrack2Cont.")
-        for i in range(1, track_count + 1):
+        for label in labels:
             lines.append("EkiTrack2.")
-            lines.append(f"TrackName={i}番線")
-            lines.append(f"TrackRyakusyou={i}")
+            lines.append(f"TrackName={_track_display_name(label)}")
+            lines.append(f"TrackRyakusyou={label}")
             lines.append(".")
         lines.append(".")
         lines.append(".")
@@ -203,7 +227,7 @@ def _station_platform_index(stations: list, station_idx: int, direction: str) ->
 NONE_INSTEAD_OF_PASS_SERVICES = {"各停", "普通"}
 
 
-def _ekijikoku_field(stations: list, direction: str, stops: dict, service: str) -> str:
+def _ekijikoku_field(stations: list, direction: str, stops: dict, service: str, tracks: dict = None) -> str:
     """
     stations: この路線の駅リスト（順序が物理的な並び順）
     stops: {駅インデックス(0-based, stationsの並び順): (着時刻sec or None, 発時刻sec or None)}
@@ -221,6 +245,10 @@ def _ekijikoku_field(stations: list, direction: str, stops: dict, service: str) 
             continue
         arr, dep = stops[idx]
         platform = _station_platform_index(stations, idx, direction)
+        if tracks and idx in tracks:
+            labels = _station_track_labels(stations[idx])
+            if tracks[idx] in labels:
+                platform = labels.index(tracks[idx])
         if arr is None and dep is None:
             if use_none:
                 entries.append("")  # 「なし」：この種別はそもそもこの駅に来ない扱い
@@ -239,14 +267,14 @@ def _ekijikoku_field(stations: list, direction: str, stops: dict, service: str) 
 
 def _append_ressya(
     lines: list, stations: list, direction: str, service_index: int,
-    service_name: str, train_number: str, stops: dict,
+    service_name: str, train_number: str, stops: dict, tracks: dict = None,
 ):
     lines.append("Ressya.")
     lines.append(f"Houkou={direction}")
     lines.append(f"Syubetsu={service_index}")
     if train_number:
         lines.append(f"Ressyabangou={train_number}")
-    lines.append(f"EkiJikoku={_ekijikoku_field(stations, direction, stops, service_name)}")
+    lines.append(f"EkiJikoku={_ekijikoku_field(stations, direction, stops, service_name, tracks)}")
     lines.append(".")
 
 
@@ -260,14 +288,14 @@ def _append_dia_block(
     for t in kudari_trains:
         _append_ressya(
             lines, stations, "Kudari", t["service_index"], service_types[t["service_index"]],
-            t.get("train_number", ""), t["stops"],
+            t.get("train_number", ""), t["stops"], t.get("tracks"),
         )
     lines.append(".")
     lines.append("Nobori.")
     for t in nobori_trains:
         _append_ressya(
             lines, stations, "Nobori", t["service_index"], service_types[t["service_index"]],
-            t.get("train_number", ""), t["stops"],
+            t.get("train_number", ""), t["stops"], t.get("tracks"),
         )
     lines.append(".")
     lines.append(".")
@@ -925,6 +953,9 @@ def build_through_line_def(route: list) -> dict:
                     "facilities": st.get("facilities", ""),
                     "stops": _unified_stops(st, line_key),
                     "notes": st.get("notes", ""),
+                    # この駅に着くまでの区間（1つ前の駅→この駅）の路線と、その路線の並び順に沿っているか
+                    "seg_line": line_key,
+                    "seg_fwd": forward,
                 }
             )
 
@@ -1699,6 +1730,83 @@ def expand_custom_dia(custom_dia: dict):
     return line_def, kudari_trains, nobori_trains
 
 
+# ---------------------------------------------------------------------------
+# 本数が少なすぎるダイヤを、終日の条件ダイヤ（generate）に自動で広げる
+# ---------------------------------------------------------------------------
+SMALL_DIA_MAX_TRAINS = 14  # これ以下の本数で、本数の指定もないときは「少なすぎる」とみなす
+_EXPLICIT_COUNT_RE = _re.compile(r"([0-9０-９]+|[一二三四五六七八九十]+)\s*(本|列車|編成|人|運用)|数本|サンプル|試し|例として")
+_TIME_WORDS = ("朝", "夕", "夜", "昼", "午前", "午後", "ラッシュ", "深夜", "早朝")
+_HOUR_RANGE_RE = _re.compile(r"(\d{1,2})\s*時(?:[0-9０-９]*分?)?\s*(?:から|〜|-|~|～)\s*(\d{1,2})\s*時")
+_DEFAULT_HEADWAYS_MIN = [8, 15, 20, 30, 40]
+
+
+def densify_small_dia(data: dict, user_text: str = "") -> dict:
+    """
+    Geminiが「個別の列車を数本だけ」並べて返してきたとき、ユーザーが本数を指定していなければ、
+    終日（時間帯の指定があればその時間帯）の運転間隔ベースの"generate"に置き換えて返す。
+    置き換えたときは data["auto_expanded"] = 元の列車数 を入れる。置き換えないときは data をそのまま返す。
+    """
+    try:
+        if not isinstance(data, dict) or data.get("generate") or not data.get("trains"):
+            return data
+        trains = data["trains"]
+        if len(trains) > SMALL_DIA_MAX_TRAINS:
+            return data
+        if any(str(t.get("duty") or "").strip() for t in trains if isinstance(t, dict)):
+            return data  # 編成（運用）指定のダイヤは、そのまま使う
+        if _EXPLICIT_COUNT_RE.search(user_text or ""):
+            return data  # 「3本だけ」など、本数を指定されている
+
+        line_def = resolve_line_def(data)
+        types = line_def["service_types"]
+
+        start_h, end_h = 5, 24
+        m = _HOUR_RANGE_RE.search(user_text or "")
+        if m and 0 <= int(m.group(1)) < 24 and 0 < int(m.group(2)) <= 24 and int(m.group(1)) < int(m.group(2)):
+            start_h, end_h = int(m.group(1)), int(m.group(2))
+        elif any(w in (user_text or "") for w in _TIME_WORDS):
+            secs = []
+            for t in trains:
+                for st in t.get("stops", []):
+                    for k in ("arrival", "departure"):
+                        v = _parse_time_to_sec(st.get(k))
+                        if v is not None:
+                            secs.append(v)
+            if secs:
+                start_h = max(0, int(min(secs) // 3600))
+                end_h = min(24, int(max(secs) // 3600) + 2)
+
+        headways = {}
+        for i, name in enumerate(types):
+            headways[name] = _DEFAULT_HEADWAYS_MIN[min(i, len(_DEFAULT_HEADWAYS_MIN) - 1)]
+        if len(types) == 1:
+            headways[types[0]] = 10
+
+        new = {k: v for k, v in data.items() if k != "trains"}
+        new["generate"] = {"start_hour": start_h, "end_hour": end_h, "headway_min": headways}
+        new["auto_expanded"] = len(trains)
+        return new
+    except Exception:
+        return data
+
+
+def _attach_tracks(line_def: dict, kudari_trains: list, nobori_trains: list) -> None:
+    """運転表と同じ番線の割り当てを、各列車の "tracks"（{駅index: 番線名}）として付ける。失敗しても何もしない。"""
+    try:
+        from diagram_export import (
+            _infos_from_internal_trains, _annotate_refuge_notes, assign_formations, _annotate_tracks_safe,
+        )
+        infos = _infos_from_internal_trains(line_def, kudari_trains, nobori_trains)
+        try:
+            _annotate_refuge_notes(line_def, infos)
+        except Exception:
+            pass
+        formations = assign_formations(infos)
+        _annotate_tracks_safe(line_def, formations)
+    except Exception as e:  # noqa: BLE001
+        print(f"[tracks] oud2の番線の割り当てをスキップしました: {type(e).__name__}: {e}", flush=True)
+
+
 def build_oud2_from_custom_dia(custom_dia: dict) -> bytes:
     """
     チャットでユーザーが実際に依頼して作られたダイヤ（Geminiが出力したDIA_JSON）から
@@ -1709,6 +1817,7 @@ def build_oud2_from_custom_dia(custom_dia: dict) -> bytes:
     "trains"（個別の列車リスト）を持つ場合は、その内容をそのまま使う。
     """
     line_def, kudari_trains, nobori_trains = expand_custom_dia(custom_dia)
+    _attach_tracks(line_def, kudari_trains, nobori_trains)
     dia_name = custom_dia.get("dia_name") or "お願いしたダイヤ"
     text = build_oud2_file(
         line_def["line_name"], dia_name, line_def["stations"], line_def["service_types"],
