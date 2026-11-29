@@ -12,6 +12,26 @@ from stations_data import TRACK_INFO, TRACK_INFO_BY_LINE
 
 K, N = "Kudari", "Nobori"
 _MARGIN_SEC = 20
+MAX_ARRIVAL_DELAY_SEC = 300  # 番線が空くのを待つ（到着を遅らせる）最大の秒数
+
+
+def _delay_arrival(info, p, delta):
+    """終着駅（折り返し駅）への到着をdelta秒遅らせる。運転表の行と元の列車データの両方を直す。"""
+    rows, idxs = info.get("rows"), info.get("row_idx")
+    if not rows or not idxs or p != len(rows) - 1:
+        return False
+    name, arr, dep, note = rows[p]
+    if not isinstance(arr, (int, float)):
+        return False
+    new_arr = int(arr) + delta
+    rows[p] = (name, new_arr, dep, (note + " " if note else "") + "場内停車（番線の空き待ち）")
+    t = info.get("internal")
+    if t is not None and idxs[p] in t["stops"]:
+        a, d = t["stops"][idxs[p]]
+        t["stops"][idxs[p]] = (new_arr, d)
+    if info.get("terminus_time") is not None:
+        info["terminus_time"] = new_arr
+    return True
 
 
 def _sec(v):
@@ -86,9 +106,10 @@ def _candidates(tracks, kind, heading, in_line, out_line):
     return order + spare
 
 
-def annotate_tracks(line_def: dict, formations: list) -> None:
+def annotate_tracks(line_def: dict, formations: list) -> int:
     """
     編成ごとの列車リスト（運転表と同じ formations）に、各行の番線 info["tracks"] を書き込む。
+    折り返し駅の番線が足りないときは、到着を最大5分まで遅らせて空きを待つ（場内停車）。遅らせた列車数を返す。
     infoには "row_idx"（各行の駅インデックス）が必要。無い列車は何もしない。
     """
     events = []
@@ -150,17 +171,41 @@ def annotate_tracks(line_def: dict, formations: list) -> None:
 
     events.sort(key=lambda e: (e[0], e[1]))
     occupancy = {}  # (駅名, 路線, 番線) -> [(開始, 終了)]
+    adjusted = 0
     for start, end, name, seg_line, tracks, kind, heading, in_line, out_line, links in events:
         cands = _candidates(tracks, kind, heading, in_line, out_line)
         if not cands:
             continue
         chosen = None
+
+        def fits(t, s0, e0):
+            used = occupancy.get((name, seg_line, t["no"]), [])
+            return all(e0 + _MARGIN_SEC <= s or s0 - _MARGIN_SEC >= e for s, e in used)
+
         if kind != "pass":
             for t in cands:
-                used = occupancy.get((name, seg_line, t["no"]), [])
-                if all(end + _MARGIN_SEC <= s or start - _MARGIN_SEC >= e for s, e in used):
+                if fits(t, start, end):
                     chosen = t
                     break
+        if chosen is None and kind in ("turn", "term"):
+            # 番線がすべて使用中なら、到着を少し遅らせて（場内停車）空くのを待つ。
+            best = None
+            for t in cands:
+                used = occupancy.get((name, seg_line, t["no"]), [])
+                busy = [e for s, e in used if s < end + _MARGIN_SEC and e > start - _MARGIN_SEC]
+                if not busy:
+                    continue
+                delta = int(max(busy) + _MARGIN_SEC - start)
+                new_end = end if kind == "turn" else end + delta
+                # 折り返しは、遅れた到着のあとに最低2分は折り返し時間を残す
+                if delta <= 0 or delta > MAX_ARRIVAL_DELAY_SEC or (kind == "turn" and start + delta + 120 > end):
+                    continue
+                if fits(t, start + delta, new_end) and (best is None or delta < best[0]):
+                    best = (delta, t, new_end)
+            if best is not None and _delay_arrival(links[0][0], links[0][1], best[0]):
+                delta, chosen, end = best
+                start += delta
+                adjusted += 1
         if chosen is None:
             chosen = cands[0]
         if kind != "pass":
@@ -168,3 +213,4 @@ def annotate_tracks(line_def: dict, formations: list) -> None:
         label = chosen["no"]
         for info, p in links:
             info["tracks"][p] = label
+    return adjusted
