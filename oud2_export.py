@@ -1165,11 +1165,11 @@ def _allocate_services(group: dict, line_def: dict, first_idx: int, last_idx: in
         # 間の種別を加えた最大4種別にする。速度差のある種別が混ざるので待避も発生する。
         cnt = {t: sum(1 for st in stations if t in st["stops"]) for t in usable}
         srt = sorted(usable, key=lambda t: (-cnt[t], types.index(t)))
-        if len(srt) > 4:
+        if len(srt) > 2:
             mid = srt[1:-1]
-            srt = [srt[0], srt[-1]] + [mid[len(mid) // 3], mid[(2 * len(mid)) // 3]]
-        elif len(srt) > 2:
-            srt = [srt[0], srt[-1]] + srt[1:-1]
+            c = (len(mid) - 1) / 2.0
+            mid = sorted(mid, key=lambda t: abs(mid.index(t) - c))
+            srt = [srt[0], srt[-1]] + mid  # 各停・最速・間の種別…と全種別を使う
         usable = srt
     weights = [2] + [1] * (len(usable) - 1)  # 先頭（各停・普通）は他の種別より多めにする
     result = []
@@ -1478,7 +1478,6 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
     for nm in start_names_spec:
         if nm not in names:
             raise ValueError(f"start_stations: 駅「{nm}」がこの経路にありません。")
-    groups = _auto_groups(groups, generate_spec, line_def, end_idx)
     start_counter = [0]
 
     kudari_all, nobori_all = [], []
@@ -1609,13 +1608,17 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
             by_service[name] = by_service.get(name, 0) + 1
         order = sorted(by_service, key=lambda n: (-by_service[n], line_def["service_types"].index(n)))
 
-        def compute(service, direction, t, fo=None):
+        def compute(service, direction, t, fo=None, lo=None):
             return _compute_stops_for_service(
                 stations, run_times, service, direction, t, dwell_sec, express,
-                first_idx if fo is None else fo, last_idx, terminals_stop=True,
+                first_idx if fo is None else fo, last_idx if lo is None else lo, terminals_stop=True,
             )
 
         use_starts = bool(start_names_spec) and not section.get("from")
+        short_rate = float(generate_spec.get("short_turn_rate", 0.1)) if generate_spec.get("short_turn", True) is not False else 0.0
+        inner_cands = [c for c in _turn_candidates(line_def) if first_idx < c < last_idx]
+        use_seq = bool(window) and short_rate > 0 and bool(inner_cands) and not cycle_target
+        period = max(2, int(round(1.0 / short_rate))) if short_rate > 0 else 0
 
         group_trains = []  # (duty_no, service, [(direction, start), ...] を後で作る)
         formation_plans = []
@@ -1651,6 +1654,33 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
                         d0 = start_sec + delta + int(j * cycle / k)
                         m_lo = -3
                     events = []
+                    if use_seq:
+                        # 1本ずつ順に作る。全線を走る列車のうち約10%（short_turn_rate）は途中の折り返し可能駅で
+                        # 折り返し、その編成の次の列車は折り返した駅から出発して、また全線を走る。
+                        t = d0
+                        direction, lo_, hi_ = "Kudari", (fo if fo is not None else first_idx), last_idx
+                        n_trip = 0
+                        while t < end_sec and n_trip < 60:
+                            full = (lo_ == first_idx and hi_ == last_idx)
+                            if full and n_trip >= 1 and (j * 3 + n_trip * 7 + base_cnt * 2) % period == 0:
+                                c = inner_cands[(j + n_trip) % len(inner_cands)]
+                                if direction == "Kudari":
+                                    hi_ = c
+                                else:
+                                    lo_ = c
+                            st_ = compute(service, direction, t, lo_, hi_)
+                            arr_ = st_[hi_ if direction == "Kudari" else lo_][0]
+                            if end_idx is None and arr_ > limit_sec:
+                                break
+                            events.append((direction, t, lo_, hi_))
+                            t = arr_ + tb
+                            if direction == "Kudari":
+                                direction, lo_, hi_ = "Nobori", first_idx, hi_
+                            else:
+                                direction, lo_, hi_ = "Kudari", lo_, last_idx
+                            n_trip += 1
+                        plans.append(events)
+                        continue
                     if fo is not None:
                         d0 -= off  # 途中駅始発の編成は、始発駅を出た場合の時刻に直して周期を合わせる
                     for m in range(m_lo, int((end_sec - start_sec) / cycle) + 3):
@@ -1658,11 +1688,11 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
                         tc = d0 + t_down + tb + m * cycle
                         ok_len = (lambda x, ln: x < end_sec) if end_idx is not None else (lambda x, ln: x + ln <= limit_sec)
                         if fo is not None and m == 0:
-                            events.append(("Kudari", ta + off, fo))
+                            events.append(("Kudari", ta + off, fo, last_idx))
                         elif start_sec <= ta < end_sec and ok_len(ta, t_down):
-                            events.append(("Kudari", ta, None))
+                            events.append(("Kudari", ta, first_idx, last_idx))
                         if start_sec <= tc < end_sec and ok_len(tc, t_up):
-                            events.append(("Nobori", tc, None))
+                            events.append(("Nobori", tc, first_idx, last_idx))
                     events.sort(key=lambda e: e[1])
                     plans.append(events)
                 return plans
@@ -1670,8 +1700,8 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
             def trains_of(plans):
                 out = {"Kudari": [], "Nobori": []}
                 for events in plans:
-                    for direction, t, fo_ in events:
-                        out[direction].append({"stops": compute(service, direction, t, fo_)})
+                    for direction, t, fo_, lo_ in events:
+                        out[direction].append({"stops": compute(service, direction, t, fo_, lo_)})
                 return out
 
             best_plans, best_cost = None, None
@@ -1697,11 +1727,11 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
             duty_no += 1
             duty = f"{duty_no:02d}{letters[(duty_no - 1) % len(letters)]}"
             service_index = line_def["service_types"].index(service)
-            for seq, (direction, t, fo_) in enumerate(events, start=1):
+            for seq, (direction, t, fo_, lo_) in enumerate(events, start=1):
                 train = {
                     "service_index": service_index,
                     "train_number": f"{duty}-{seq:02d}",
-                    "stops": compute(service, direction, t, fo_),
+                    "stops": compute(service, direction, t, fo_, lo_),
                     "start_sec": t,
                     "duty": duty,
                     "turn_sec": tb_used,
