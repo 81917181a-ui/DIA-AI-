@@ -1161,7 +1161,16 @@ def _allocate_services(group: dict, line_def: dict, first_idx: int, last_idx: in
     candidates = hint or types
     usable = [t for t in candidates if sum(1 for st in stations if t in st["stops"]) >= 2] or list(candidates)
     if not hint:
-        usable = usable[:4]  # 種別の指定がなければ代表的な4種別まで
+        # 種別の指定がなければ、停車駅が最も多い種別（各停）と最も少ない種別（最速）を先頭に、
+        # 間の種別を加えた最大4種別にする。速度差のある種別が混ざるので待避も発生する。
+        cnt = {t: sum(1 for st in stations if t in st["stops"]) for t in usable}
+        srt = sorted(usable, key=lambda t: (-cnt[t], types.index(t)))
+        if len(srt) > 4:
+            mid = srt[1:-1]
+            srt = [srt[0], srt[-1]] + [mid[len(mid) // 3], mid[(2 * len(mid)) // 3]]
+        elif len(srt) > 2:
+            srt = [srt[0], srt[-1]] + srt[1:-1]
+        usable = srt
     weights = [2] + [1] * (len(usable) - 1)  # 先頭（各停・普通）は他の種別より多めにする
     result = []
     for name, c in zip(usable, _apportion(count, weights)):
@@ -1344,6 +1353,85 @@ def _apply_refuge(kudari: list, nobori: list, line_def: dict) -> int:
     return count
 
 
+def _turn_candidates(line_def: dict) -> list:
+    """途中で折り返せる駅（設備の説明に「折り返し可能」とあり、「行わない」とは書かれていない駅）。"""
+    out = []
+    n = len(line_def["stations"])
+    for i, st in enumerate(line_def["stations"]):
+        fac = str(st.get("facilities") or "") + str(st.get("notes") or "")
+        if 0 < i < n - 1 and "折り返し可能" in fac and "折り返しは行わない" not in fac:
+            out.append(i)
+    return out
+
+
+def _auto_groups(groups: list, generate_spec: dict, line_def: dict, end_idx=None) -> list:
+    """
+    区間も種別も指定されていない編成グループ（count3以上）を、全区間を走る編成と
+    途中折り返し（区間運転）の編成に自動で分ける。generateの"short_turn": falseで無効。
+    """
+    if generate_spec.get("short_turn", True) is False:
+        return groups
+    cands = _turn_candidates(line_def)
+    names = [st["name"] for st in line_def["stations"]]
+    n = len(names)
+    if not cands:
+        return groups
+    out = []
+    for g in groups:
+        if (not isinstance(g, dict) or g.get("section") or g.get("services") or g.get("loop")
+                or int(g.get("count") or 0) < 3):
+            out.append(g)
+            continue
+        count = int(g["count"])
+        n_short = max(1, int(round(count * 0.4)))
+        full = dict(g, count=count - n_short)
+        out.append(full)
+        for k in range(n_short):
+            if k % 2 == 0:
+                tgt = end_idx if end_idx is not None else int(n * 0.6)
+                c = min(cands, key=lambda i: abs(i - tgt))
+                out.append({"count": 1, "section": {"from": names[0], "to": names[c]}})
+            else:
+                c = min(cands, key=lambda i: abs(i - int(n * 0.4)))
+                out.append({"count": 1, "section": {"from": names[c], "to": names[-1]}})
+    return out
+
+
+def _apply_end_station(kudari: list, nobori: list, line_def: dict, end_idx: int, end_sec: int, tol_sec: int):
+    """各編成の最後の列車を、指定駅（end_idx）に終着させる（到着が end_sec±tol_sec に入る列車で打ち切る）。"""
+    by_duty = {}
+    for direction, trains in (("Kudari", kudari), ("Nobori", nobori)):
+        for t in trains:
+            by_duty.setdefault(t.get("duty"), []).append((direction, t))
+    for duty, items in by_duty.items():
+        if not duty:
+            continue
+        items.sort(key=lambda x: x[1].get("start_sec", 0))
+        reach = []
+        for pos, (d, t) in enumerate(items):
+            v = t["stops"].get(end_idx)
+            if v and v[0] is not None:
+                reach.append((pos, v[0]))
+        if not reach:
+            continue
+        inwin = [r for r in reach if end_sec - tol_sec <= r[1] <= end_sec + tol_sec]
+        if inwin:
+            pos = min(inwin, key=lambda r: abs(r[1] - end_sec))[0]
+        else:
+            early = [r for r in reach if r[1] <= end_sec + tol_sec]
+            if not early:
+                continue
+            pos = early[-1][0]
+        for k, (d, t) in enumerate(items):
+            if k > pos:
+                (kudari if d == "Kudari" else nobori).remove(t)
+            elif k == pos:
+                for i in list(t["stops"]):
+                    if (i > end_idx) if d == "Kudari" else (i < end_idx):
+                        del t["stops"][i]
+                t["stops"][end_idx] = (t["stops"][end_idx][0], None)
+
+
 def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_sec: int, dwell_sec: int):
     """
     "formations"（編成数の指定）から、各編成が始発駅→終着駅→折り返し→始発駅…と往復を繰り返す
@@ -1375,6 +1463,23 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
     hm = generate_spec.get("headway_min")
     if hm:
         hint_services = [r for r in (normalize_service_name(k, line_def["service_types"]) for k in hm) if r]
+        if len(hint_services) < 2:
+            hint_services = None  # 種別が1つだけ書かれていても、指定（services）がなければ種別は自動で混ぜる
+    end_idx = None
+    end_name = generate_spec.get("end_station")
+    if end_name:
+        hits = [i for i, x in enumerate(names) if x == end_name]
+        if not hits:
+            raise ValueError(f"end_station: 駅「{end_name}」がこの経路にありません。")
+        end_idx = hits[0]
+    start_names_spec = generate_spec.get("start_stations") or []
+    if isinstance(start_names_spec, str):
+        start_names_spec = [start_names_spec]
+    for nm in start_names_spec:
+        if nm not in names:
+            raise ValueError(f"start_stations: 駅「{nm}」がこの経路にありません。")
+    groups = _auto_groups(groups, generate_spec, line_def, end_idx)
+    start_counter = [0]
 
     kudari_all, nobori_all = [], []
     placed_state = {"Kudari": {}, "Nobori": {}}
@@ -1504,11 +1609,13 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
             by_service[name] = by_service.get(name, 0) + 1
         order = sorted(by_service, key=lambda n: (-by_service[n], line_def["service_types"].index(n)))
 
-        def compute(service, direction, t):
+        def compute(service, direction, t, fo=None):
             return _compute_stops_for_service(
                 stations, run_times, service, direction, t, dwell_sec, express,
-                first_idx, last_idx, terminals_stop=True,
+                first_idx if fo is None else fo, last_idx, terminals_stop=True,
             )
+
+        use_starts = bool(start_names_spec) and not section.get("from")
 
         group_trains = []  # (duty_no, service, [(direction, start), ...] を後で作る)
         formation_plans = []
@@ -1521,9 +1628,21 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
                 tb = (cycle_target - t_down - t_up) // 2  # 運転間隔（1周の時間）を指定された値に合わせる
             cycle = t_down + tb + t_up + tb
 
+            base_cnt = start_counter[0]
+            if use_starts:
+                start_counter[0] += k
+
             def make(delta):
                 plans = []
                 for j in range(k):
+                    fo = None
+                    off = 0
+                    if use_starts:
+                        sn = start_names_spec[(base_cnt + j) % len(start_names_spec)]
+                        si = names.index(sn)
+                        if first_idx < si < last_idx:
+                            fo = si
+                            off = compute(service, "Kudari", 0)[si][1] or 0
                     if window:
                         # 全列車が始発から出るのを、運転開始から window 秒以内に収める
                         d0 = start_sec + delta + int(j * window / k)
@@ -1532,13 +1651,18 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
                         d0 = start_sec + delta + int(j * cycle / k)
                         m_lo = -3
                     events = []
+                    if fo is not None:
+                        d0 -= off  # 途中駅始発の編成は、始発駅を出た場合の時刻に直して周期を合わせる
                     for m in range(m_lo, int((end_sec - start_sec) / cycle) + 3):
                         ta = d0 + m * cycle
                         tc = d0 + t_down + tb + m * cycle
-                        if start_sec <= ta < end_sec and ta + t_down <= limit_sec:
-                            events.append(("Kudari", ta))
-                        if start_sec <= tc < end_sec and tc + t_up <= limit_sec:
-                            events.append(("Nobori", tc))
+                        ok_len = (lambda x, ln: x < end_sec) if end_idx is not None else (lambda x, ln: x + ln <= limit_sec)
+                        if fo is not None and m == 0:
+                            events.append(("Kudari", ta + off, fo))
+                        elif start_sec <= ta < end_sec and ok_len(ta, t_down):
+                            events.append(("Kudari", ta, None))
+                        if start_sec <= tc < end_sec and ok_len(tc, t_up):
+                            events.append(("Nobori", tc, None))
                     events.sort(key=lambda e: e[1])
                     plans.append(events)
                 return plans
@@ -1546,8 +1670,8 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
             def trains_of(plans):
                 out = {"Kudari": [], "Nobori": []}
                 for events in plans:
-                    for direction, t in events:
-                        out[direction].append({"stops": compute(service, direction, t)})
+                    for direction, t, fo_ in events:
+                        out[direction].append({"stops": compute(service, direction, t, fo_)})
                 return out
 
             best_plans, best_cost = None, None
@@ -1573,17 +1697,20 @@ def _expand_formations(generate_spec: dict, line_def: dict, start_sec: int, end_
             duty_no += 1
             duty = f"{duty_no:02d}{letters[(duty_no - 1) % len(letters)]}"
             service_index = line_def["service_types"].index(service)
-            for seq, (direction, t) in enumerate(events, start=1):
+            for seq, (direction, t, fo_) in enumerate(events, start=1):
                 train = {
                     "service_index": service_index,
                     "train_number": f"{duty}-{seq:02d}",
-                    "stops": compute(service, direction, t),
+                    "stops": compute(service, direction, t, fo_),
                     "start_sec": t,
                     "duty": duty,
                     "turn_sec": tb_used,
                 }
                 (kudari_all if direction == "Kudari" else nobori_all).append(train)
 
+    if end_idx is not None:
+        _apply_end_station(kudari_all, nobori_all, line_def, end_idx, end_sec,
+                           int(float(generate_spec.get("end_tolerance_min", 15)) * 60))
     if generate_spec.get("refuge", True):
         _apply_refuge(kudari_all, nobori_all, line_def)
     # 待避で遅れて終了時刻の許容（±）を超える列車は、間に合う最後の主要駅で運転を終える
