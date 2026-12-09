@@ -1097,6 +1097,17 @@ def main():
                         mime="application/octet-stream",
                         key=f"oud2_custom_dl_{current_id}_{i}",
                     )
+                    try:
+                        from exdia_export import build_exdia_from_custom_dia
+                        st.download_button(
+                            "📥 このダイヤを.exdia（ExDia形式・運用番号つき）でダウンロード",
+                            data=build_exdia_from_custom_dia(cd),
+                            file_name="custom_dia.exdia",
+                            mime="application/octet-stream",
+                            key=f"exdia_custom_dl_{current_id}_{i}",
+                        )
+                    except Exception as e2:
+                        st.caption(f"（.exdiaは作成できませんでした: {e2}）")
                 except Exception as e:
                     # 路線データの変更などで過去のダイヤが作れなくなっても、チャット画面全体は落とさない
                     st.caption(f"（このダイヤの.oud2は現在のデータでは作成できません: {e}）")
